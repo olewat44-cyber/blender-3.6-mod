@@ -1,0 +1,3 @@
+# Membuat file .gitignore jika belum ada, dan mengecualikan folder lib & build
+echo "lib/" >> .gitignore
+echo "build*/" >> .gitignore
