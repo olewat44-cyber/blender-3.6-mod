@@ -1,0 +1,38 @@
+# OpenVDB 10.0.0 - RootNode.h fix for ClangCL (Blender 3.6, Windows)
+#
+# Error:
+#   openvdb/tree/RootNode.h(1164,80): error: use of undeclared identifier 'ValueT'
+#
+# Cause: clang-cl uses delayed template parsing. Clang then does not see type
+# aliases declared in the enclosing function body from inside a local class of a
+# template member function (LLVM issue 57636).
+#
+# Fix: declare the two aliases inside the local class `Local`, where they are
+# used. Types, the const-reference parameter and the value conversion are the
+# same as before.
+#
+# Target: lib/win64_vc15/openvdb/include/openvdb/tree/RootNode.h
+# Apply from the root of the win64_vc15 library folder: git apply -p1 <patch>
+
+--- a/openvdb/include/openvdb/tree/RootNode.h
++++ b/openvdb/include/openvdb/tree/RootNode.h
+@@ -1151,15 +1151,17 @@
+ {
+     static inline void copyWithValueConversion(RootT& self, const OtherRootT& other)
+     {
+-        using ValueT = typename RootT::ValueType;
+         using ChildT = typename RootT::ChildNodeType;
+         using NodeStruct = typename RootT::NodeStruct;
+         using Tile = typename RootT::Tile;
+-        using OtherValueT = typename OtherRootT::ValueType;
+         using OtherMapCIter = typename OtherRootT::MapCIter;
+         using OtherTile = typename OtherRootT::Tile;
+ 
+         struct Local {
++            // clang-cl does not see aliases from the enclosing function scope
++            // inside a local class of a template member function.
++            using ValueT = typename RootT::ValueType;
++            using OtherValueT = typename OtherRootT::ValueType;
+             /// @todo Consider using a value conversion functor passed as an argument instead.
+             static inline ValueT convertValue(const OtherValueT& val) { return ValueT(val); }
+         };

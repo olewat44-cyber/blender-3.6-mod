@@ -83,6 +83,135 @@ jobs:
 
           Write-Host "Library check passed: $($binaries.Count) binaries, no LFS pointers."
 
+      - name: Patch OpenVDB RootNode.h for ClangCL
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $libRoot = (Resolve-Path "../lib/win64_vc15").Path
+          $patchFile = Join-Path $env:GITHUB_WORKSPACE ".github/workflows/patches/openvdb-rootnode-clangcl.patch"
+          $headerRel = "openvdb/include/openvdb/tree/RootNode.h"
+          $header = Join-Path $libRoot $headerRel
+
+          if (-not (Test-Path $patchFile)) {
+            throw "Patch file not found: $patchFile"
+          }
+          if (-not (Test-Path $header)) {
+            throw "OpenVDB header not found: $header"
+          }
+
+          # Exact OpenVDB 10.0.0 code before the patch. Indent is 8/12 spaces.
+          $originalLines = @(
+            "        using ValueT = typename RootT::ValueType;",
+            "        using ChildT = typename RootT::ChildNodeType;",
+            "        using NodeStruct = typename RootT::NodeStruct;",
+            "        using Tile = typename RootT::Tile;",
+            "        using OtherValueT = typename OtherRootT::ValueType;",
+            "        using OtherMapCIter = typename OtherRootT::MapCIter;",
+            "        using OtherTile = typename OtherRootT::Tile;",
+            "",
+            "        struct Local {",
+            "            /// @todo Consider using a value conversion functor passed as an argument instead.",
+            "            static inline ValueT convertValue(const OtherValueT& val) { return ValueT(val); }",
+            "        };"
+          ) -join "`n"
+
+          # Exact code this patch must produce.
+          $patchedLines = @(
+            "        using ChildT = typename RootT::ChildNodeType;",
+            "        using NodeStruct = typename RootT::NodeStruct;",
+            "        using Tile = typename RootT::Tile;",
+            "        using OtherMapCIter = typename OtherRootT::MapCIter;",
+            "        using OtherTile = typename OtherRootT::Tile;",
+            "",
+            "        struct Local {",
+            "            // clang-cl does not see aliases from the enclosing function scope",
+            "            // inside a local class of a template member function.",
+            "            using ValueT = typename RootT::ValueType;",
+            "            using OtherValueT = typename OtherRootT::ValueType;",
+            "            /// @todo Consider using a value conversion functor passed as an argument instead.",
+            "            static inline ValueT convertValue(const OtherValueT& val) { return ValueT(val); }",
+            "        };"
+          ) -join "`n"
+
+          function Get-BlockCount([string] $text, [string] $block) {
+            return ([regex]::Matches($text, [regex]::Escape($block))).Count
+          }
+
+          # git writes patch errors to stderr. Stop that from ending the step in
+          # the expected "patch does not apply" case; the exit code decides.
+          function Invoke-Git([string[]] $gitArgs) {
+            $previous = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+              & git @gitArgs 2>&1 | ForEach-Object { Write-Host $_ }
+              return $LASTEXITCODE
+            }
+            finally {
+              $ErrorActionPreference = $previous
+            }
+          }
+
+          $before = [System.IO.File]::ReadAllText($header)
+          $normalizedBefore = $before.Replace("`r`n", "`n")
+
+          $originalCount = Get-BlockCount $normalizedBefore $originalLines
+          $patchedCount = Get-BlockCount $normalizedBefore $patchedLines
+          $alreadyPatched = $false
+
+          if ($patchedCount -eq 1 -and $originalCount -eq 0) {
+            # The header already has the fix. Never apply the patch a second time.
+            $alreadyPatched = $true
+            Write-Host "OpenVDB RootNode.h is already patched. The patch is not applied again."
+          }
+          elseif ($originalCount -ne 1 -or $patchedCount -ne 0) {
+            throw "Expected OpenVDB 10.0.0 code not found exactly once in $headerRel (original blocks: $originalCount, patched blocks: $patchedCount). The bundled header does not match. Stop without changing it."
+          }
+
+          # A Windows checkout of the library can use CRLF line endings. The patch
+          # was validated against LF bytes, so make the header match first. This
+          # does not change any code, only line endings.
+          if ($before.Contains("`r`n")) {
+            [System.IO.File]::WriteAllText($header, $before.Replace("`r`n", "`n"))
+            Write-Host "Normalized $headerRel from CRLF to LF line endings."
+          }
+
+          if (-not $alreadyPatched) {
+            $checkExit = Invoke-Git @("-C", $libRoot, "apply", "--check", "-p1", $patchFile)
+            if ($checkExit -ne 0) {
+              throw "Patch check failed for $headerRel (git apply --check exit code $checkExit)."
+            }
+
+            $applyExit = Invoke-Git @("-C", $libRoot, "apply", "-p1", $patchFile)
+            if ($applyExit -ne 0) {
+              throw "Patch apply failed for $headerRel (git apply exit code $applyExit)."
+            }
+          }
+
+          # Verify the result independently of git apply.
+          $after = [System.IO.File]::ReadAllText($header)
+          $normalizedAfter = $after.Replace("`r`n", "`n")
+
+          if ((Get-BlockCount $normalizedAfter $patchedLines) -ne 1) {
+            throw "Patched declarations are not present exactly once in $headerRel."
+          }
+          if ((Get-BlockCount $normalizedAfter $originalLines) -ne 0) {
+            throw "Original declarations are still present after patching: $headerRel"
+          }
+          if ((Get-BlockCount $normalizedAfter "            static inline ValueT convertValue(const OtherValueT& val) { return ValueT(val); }") -ne 1) {
+            throw "convertValue is not defined exactly once in $headerRel."
+          }
+
+          # A second application must be rejected, and must not change the file.
+          $secondCheck = Invoke-Git @("-C", $libRoot, "apply", "--check", "-p1", $patchFile)
+          if ($secondCheck -eq 0) {
+            throw "The patch still applies after patching. The header might be corrupted: $headerRel"
+          }
+          if ([System.IO.File]::ReadAllText($header) -ne $after) {
+            throw "The header changed during the repeated-apply check: $headerRel"
+          }
+
+          Write-Host "OpenVDB RootNode.h check passed: fix present once, second apply rejected, file unchanged."
+
       - name: Patch profiling.cpp for MSVC 14.44 STL
         run: |
           $ErrorActionPreference = "Stop"
