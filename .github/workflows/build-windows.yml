@@ -16,21 +16,9 @@ jobs:
           git lfs install
           git clone --depth 1 --branch blender-v3.6-release https://projects.blender.org/blender/lib-windows_x64.git ../lib/win64_vc15
 
-      - name: Patch GHOST_Wintab for MSVC 14.44
-        run: |
-          $file = "intern/ghost/intern/GHOST_Wintab.cc"
-          $lines = Get-Content $file
-          # Bungkus argumen di baris 191 (index 190) dengan static_cast<size_t>(...)
-          $lines[190] = $lines[190] -replace '^(\s*)([^,/\r\n]+)(,?)$', '$1static_cast<size_t>($2)$3'
-          $lines | Set-Content $file
-          Write-Host "Hasil baris 190-192:"
-          $lines[189..191]
-
       - name: Configure & Build Blender
-        env:
-          CL: /WX- /wd5287
         run: |
-          cmake -S "$env:GITHUB_WORKSPACE" -B ../build_windows -G "Visual Studio 17 2022" -A x64 -DWITH_BUILDINFO=OFF -DWITH_GTESTS=OFF -DWITH_INTERNATIONAL=OFF -DWITH_WINDOWS_PDB=OFF -DWITH_CYCLES_CUDA_BINARIES=OFF -DWITH_CYCLES_OPTIX=OFF -DWITH_CYCLES_HIP_BINARIES=OFF -DWITH_CYCLES_ONEAPI=OFF
+          cmake -S "$env:GITHUB_WORKSPACE" -B ../build_windows -G "Visual Studio 17 2022" -A x64 -T ClangCL -DCMAKE_C_FLAGS="-Wno-everything" -DCMAKE_CXX_FLAGS="-Wno-everything" -DWITH_BUILDINFO=OFF -DWITH_GTESTS=OFF -DWITH_INTERNATIONAL=OFF -DWITH_WINDOWS_PDB=OFF -DWITH_CYCLES_CUDA_BINARIES=OFF -DWITH_CYCLES_OPTIX=OFF -DWITH_CYCLES_HIP_BINARIES=OFF -DWITH_CYCLES_ONEAPI=OFF
           cmake --build ../build_windows --target blender BlendThumb --config Release -- /m /p:CL_MPCount=$env:NUMBER_OF_PROCESSORS
           cmake --build ../build_windows --target INSTALL --config Release -- /m /p:CL_MPCount=$env:NUMBER_OF_PROCESSORS
 
