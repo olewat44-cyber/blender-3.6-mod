@@ -6,6 +6,11 @@ on:
 jobs:
   build:
     runs-on: windows-2022
+    timeout-minutes: 180
+
+    defaults:
+      run:
+        shell: powershell
 
     steps:
       - name: Checkout source code
@@ -13,25 +18,175 @@ jobs:
 
       - name: Download Blender 3.6 Windows Libraries
         run: |
+          $ErrorActionPreference = "Stop"
+
           git lfs install
+          if ($LASTEXITCODE -ne 0) {
+            throw "git lfs install failed with exit code $LASTEXITCODE"
+          }
+
           git clone --depth 1 --branch blender-v3.6-release https://projects.blender.org/blender/lib-windows_x64.git ../lib/win64_vc15
+          if ($LASTEXITCODE -ne 0) {
+            throw "Library clone failed with exit code $LASTEXITCODE"
+          }
+
+          git -C ../lib/win64_vc15 lfs pull
+          if ($LASTEXITCODE -ne 0) {
+            throw "git lfs pull failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Verify Library Integrity
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $libRoot = (Resolve-Path "../lib/win64_vc15").Path
+
+          # Representative files that the Windows build must link against.
+          $required = @(
+            "$libRoot/jpeg/lib/libjpeg.lib",
+            "$libRoot/zlib/lib/libz_st.lib",
+            "$libRoot/epoxy/lib/epoxy.lib",
+            "$libRoot/pthreads/lib/pthreadVC3.lib"
+          )
+
+          foreach ($file in $required) {
+            if (-not (Test-Path $file)) {
+              throw "Required library file is missing: $file"
+            }
+            $item = Get-Item $file
+            if ($item.Length -lt 512) {
+              $head = [System.Text.Encoding]::ASCII.GetString(
+                [System.IO.File]::ReadAllBytes($file)[0..200]
+              )
+              if ($head -like "version https://git-lfs.github.com/spec/v1*") {
+                throw "Git LFS pointer file found instead of binary: $file"
+              }
+              throw "Library file is too small to be usable: $file ($($item.Length) bytes)"
+            }
+          }
+
+          # Fail on any remaining LFS pointer among the library binaries.
+          $binaries = Get-ChildItem -Path $libRoot -Recurse -File -Include *.lib,*.dll
+          if ($binaries.Count -lt 100) {
+            throw "Only $($binaries.Count) library binaries found. The LFS download looks incomplete."
+          }
+
+          $suspects = $binaries | Where-Object { $_.Length -lt 512 }
+          foreach ($item in $suspects) {
+            $head = [System.Text.Encoding]::ASCII.GetString(
+              [System.IO.File]::ReadAllBytes($item.FullName)[0..200]
+            )
+            if ($head -like "version https://git-lfs.github.com/spec/v1*") {
+              throw "Git LFS pointer file found instead of binary: $($item.FullName)"
+            }
+          }
+
+          Write-Host "Library check passed: $($binaries.Count) binaries, no LFS pointers."
 
       - name: Patch profiling.cpp for MSVC 14.44 STL
         run: |
+          $ErrorActionPreference = "Stop"
+
           $file = "intern/cycles/util/profiling.cpp"
-          if (Test-Path $file) {
-            Set-Content $file (@("#include <chrono>") + (Get-Content $file))
+          if (-not (Test-Path $file)) {
+            throw "Cannot patch missing file: $file"
+          }
+          Set-Content $file (@("#include <chrono>") + (Get-Content $file))
+
+      - name: Configure Blender
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $libDir = (Resolve-Path "../lib/win64_vc15").Path.Replace("\", "/")
+
+          $cmakeArgs = @(
+            "-S", "$env:GITHUB_WORKSPACE",
+            "-B", "../build_windows",
+            "-G", "Visual Studio 17 2022",
+            "-A", "x64",
+            "-T", "ClangCL",
+            "-DCMAKE_C_FLAGS=-Wno-everything -Wno-error",
+            "-DCMAKE_CXX_FLAGS=-Wno-everything -Wno-error",
+            "-DLIBDIR=$libDir",
+            "-DWITH_UNITY_BUILD=OFF",
+            "-DWITH_BUILDINFO=OFF",
+            "-DWITH_GTESTS=OFF",
+            "-DWITH_INTERNATIONAL=OFF",
+            "-DWITH_WINDOWS_PDB=OFF",
+            "-DWITH_CYCLES_CUDA_BINARIES=OFF",
+            "-DWITH_CYCLES_DEVICE_OPTIX=OFF",
+            "-DWITH_CYCLES_HIP_BINARIES=OFF",
+            "-DWITH_CYCLES_DEVICE_ONEAPI=OFF"
+          )
+
+          & cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "CMake configure failed with exit code $LASTEXITCODE"
           }
 
-      - name: Configure & Build Blender
+      - name: Build Blender
         run: |
-          cmake -S "$env:GITHUB_WORKSPACE" -B ../build_windows -G "Visual Studio 17 2022" -A x64 -T ClangCL -DCMAKE_C_FLAGS="-Wno-everything -Wno-error" -DCMAKE_CXX_FLAGS="-Wno-everything -Wno-error" -DWITH_BUILDINFO=OFF -DWITH_GTESTS=OFF -DWITH_INTERNATIONAL=OFF -DWITH_WINDOWS_PDB=OFF -DWITH_CYCLES_CUDA_BINARIES=OFF -DWITH_CYCLES_OPTIX=OFF -DWITH_CYCLES_HIP_BINARIES=OFF -DWITH_CYCLES_ONEAPI=OFF
-          cmake --build ../build_windows --target blender BlendThumb --config Release -- /m /p:CL_MPCount=$env:NUMBER_OF_PROCESSORS
-          cmake --build ../build_windows --target INSTALL --config Release -- /m /p:CL_MPCount=$env:NUMBER_OF_PROCESSORS
+          $ErrorActionPreference = "Stop"
+
+          & cmake --build ../build_windows --target blender --config Release -- /m /p:CL_MPCount=$env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) {
+            throw "Blender build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Build BlendThumb
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          & cmake --build ../build_windows --target BlendThumb --config Release -- /m /p:CL_MPCount=$env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) {
+            throw "BlendThumb build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Install Blender
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          & cmake --build ../build_windows --target INSTALL --config Release -- /m /p:CL_MPCount=$env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) {
+            throw "INSTALL failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Smoke test installed Blender
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Install prefix is build/bin/$<CONFIG>, so the portable tree is bin/Release.
+          $exe = "../build_windows/bin/Release/blender.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Installed executable not found: $exe"
+          }
+
+          $exe = (Resolve-Path $exe).Path
+          $output = & $exe --version 2>&1
+          $code = $LASTEXITCODE
+          $output | Out-Host
+
+          if ($code -ne 0) {
+            throw "blender.exe --version failed with exit code $code"
+          }
+          if (($output -join "`n") -notmatch "Blender 3\.6") {
+            throw "blender.exe --version did not report Blender 3.6"
+          }
 
       - name: Compress Build Output
         run: |
-          Compress-Archive -Path ../build_windows/bin/* -DestinationPath Blender-3.6-Custom.zip -CompressionLevel Fastest
+          $ErrorActionPreference = "Stop"
+
+          $installDir = "../build_windows/bin/Release"
+          if (-not (Test-Path "$installDir/blender.exe")) {
+            throw "Cannot package: installed Blender not found in $installDir"
+          }
+
+          Compress-Archive -Path "$installDir/*" -DestinationPath Blender-3.6-Custom.zip -CompressionLevel Fastest
+
+          if (-not (Test-Path Blender-3.6-Custom.zip)) {
+            throw "Archive was not created: Blender-3.6-Custom.zip"
+          }
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
