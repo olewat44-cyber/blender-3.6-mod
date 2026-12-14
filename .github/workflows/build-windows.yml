@@ -16,9 +16,16 @@ jobs:
           git lfs install
           git clone --depth 1 --branch blender-v3.6-release https://projects.blender.org/blender/lib-windows_x64.git ../lib/win64_vc15
 
+      - name: Patch GHOST_Wintab for MSVC 14.44
+        run: |
+          $file = "intern/ghost/intern/GHOST_Wintab.cc"
+          if (Test-Path $file) {
+            (Get-Content $file) -replace '\{([a-zA-Z0-9_]+),\s*([a-zA-Z0-9_]+)\}', '{static_cast<size_t>($1), $2}' | Set-Content $file
+          }
+
       - name: Configure & Build Blender
         env:
-          CL: /WX- /wd5287 /Zc:narrowing-
+          CL: /WX- /wd5287
         run: |
           cmake -S "$env:GITHUB_WORKSPACE" -B ../build_windows -G "Visual Studio 17 2022" -A x64 -DWITH_BUILDINFO=OFF -DWITH_GTESTS=OFF -DWITH_INTERNATIONAL=OFF -DWITH_WINDOWS_PDB=OFF -DWITH_CYCLES_CUDA_BINARIES=OFF -DWITH_CYCLES_OPTIX=OFF -DWITH_CYCLES_HIP_BINARIES=OFF -DWITH_CYCLES_ONEAPI=OFF
           cmake --build ../build_windows --target blender BlendThumb --config Release -- /m /p:CL_MPCount=$env:NUMBER_OF_PROCESSORS
