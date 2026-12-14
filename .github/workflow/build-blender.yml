@@ -13,7 +13,8 @@ jobs:
 
       - name: Download Blender 3.6 Windows Libraries
         run: |
-          svn checkout https://svn.blender.org/svnroot/bf-blender/tags/blender-3.6-release/lib/win64_vc15 ../lib/win64_vc15
+          git lfs install
+          git clone --depth 1 --branch blender-v3.6-release https://projects.blender.org/blender/lib-windows_x64.git ../lib/win64_vc15
 
       - name: Configure & Build Blender
         run: |
