@@ -175,6 +175,7 @@ jobs:
           if ($patchedCount -eq 1 -and $originalCount -eq 0) {
             # The header already has the fix. Never apply the patch a second time.
             Write-Host "OpenVDB RootNode.h is already patched. The patch is not applied again."
+            $global:LASTEXITCODE = 0
             exit 0
           }
           if ($originalCount -ne 1 -or $patchedCount -ne 0) {
@@ -261,6 +262,15 @@ jobs:
 
           Remove-Item -Recurse -Force $workRoot
           Write-Host "OpenVDB RootNode.h patched and verified: fix present once, second apply rejected, line endings kept."
+
+          # The repeated-apply check above must fail, so that git call leaves a
+          # nonzero $LASTEXITCODE. GitHub Actions runs this script with pwsh and
+          # then runs "exit $LASTEXITCODE". The step would report failure even
+          # when every check passed. Reset the value and exit 0 here. Every real
+          # error above uses throw, and throw still ends the step with a
+          # nonzero code.
+          $global:LASTEXITCODE = 0
+          exit 0
 
       - name: Patch profiling.cpp for MSVC 14.44 STL
         run: |
