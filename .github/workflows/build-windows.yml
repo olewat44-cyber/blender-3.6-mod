@@ -1,4 +1,4 @@
-name: Build Blender 3.6 Windows
+name: Build Blender 3.6 Windows (Fast)
 
 on:
   workflow_dispatch:
@@ -16,16 +16,27 @@ jobs:
           git lfs install
           git clone --depth 1 --branch blender-v3.6-release https://projects.blender.org/blender/lib-windows_x64.git ../lib/win64_vc15
 
-      - name: Configure & Build Blender
+      - name: Configure & Build Blender (Optimized)
         run: |
           mkdir ../build_windows
           cd ../build_windows
-          cmake -G "Visual Studio 17 2022" -A x64 "$env:GITHUB_WORKSPACE"
-          cmake --build . --target INSTALL --config Release -j 4
+          cmake -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_C_FLAGS="/WX-" `
+            -DCMAKE_CXX_FLAGS="/WX-" `
+            -DCMAKE_UNITY_BUILD=ON `
+            -DWITH_BUILDINFO=OFF `
+            -DWITH_GTESTS=OFF `
+            -DWITH_CYCLES_CUDA_BINARIES=OFF `
+            -DWITH_CYCLES_OPTIX=OFF `
+            -DWITH_CYCLES_HIP_BINARIES=OFF `
+            -DWITH_CYCLES_ONEAPI=OFF `
+            "$env:GITHUB_WORKSPACE"
+          cmake --build . --config Release -- /m /p:CL_MPCount=$env:NUMBER_OF_PROCESSORS
+          cmake --install . --config Release
 
       - name: Compress Build Output
         run: |
-          Compress-Archive -Path ../build_windows/bin/Release/* -DestinationPath Blender-3.6-Custom.zip
+          Compress-Archive -Path ../build_windows/bin/Release/* -DestinationPath Blender-3.6-Custom.zip -CompressionLevel Fastest
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
