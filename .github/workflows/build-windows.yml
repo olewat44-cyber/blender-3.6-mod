@@ -30,7 +30,7 @@ jobs:
             -DWITH_CYCLES_OPTIX=OFF `
             -DWITH_CYCLES_HIP_BINARIES=OFF `
             -DWITH_CYCLES_ONEAPI=OFF `
-            -DWITH_INTERNATIONAL=OFF
+            -DWITH_INTERNATIONAL=OFF `
             "$env:GITHUB_WORKSPACE"
           cmake --build . --config Release -- /m /p:CL_MPCount=$env:NUMBER_OF_PROCESSORS
           cmake --install . --config Release
