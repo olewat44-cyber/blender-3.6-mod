@@ -19,11 +19,12 @@ jobs:
       - name: Patch GHOST_Wintab for MSVC 14.44
         run: |
           $file = "intern/ghost/intern/GHOST_Wintab.cc"
-          $raw = Get-Content $file -Raw
-          $raw = [regex]::Replace($raw, '(std::vector<BYTE>\s+\w+\s*\{)\s*([^,\}]+),', '$1 static_cast<size_t>($2),')
-          $raw = [regex]::Replace($raw, '(std::vector<uint8_t>\s+\w+\s*\{)\s*([^,\}]+),', '$1 static_cast<size_t>($2),')
-          Set-Content $file $raw -NoNewline
-          Get-Content $file | Select-Object -Skip 184 -First 15
+          $lines = Get-Content $file
+          # Bungkus argumen di baris 191 (index 190) dengan static_cast<size_t>(...)
+          $lines[190] = $lines[190] -replace '^(\s*)([^,/\r\n]+)(,?)$', '$1static_cast<size_t>($2)$3'
+          $lines | Set-Content $file
+          Write-Host "Hasil baris 190-192:"
+          $lines[189..191]
 
       - name: Configure & Build Blender
         env:
