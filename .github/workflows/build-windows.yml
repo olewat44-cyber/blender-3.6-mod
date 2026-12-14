@@ -88,12 +88,12 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $libRoot = (Resolve-Path "../lib/win64_vc15").Path
-          $patchFile = Join-Path $env:GITHUB_WORKSPACE ".github/workflows/patches/openvdb-rootnode-clangcl.patch"
+          $patchSource = Join-Path $env:GITHUB_WORKSPACE ".github/workflows/patches/openvdb-rootnode-clangcl.patch"
           $headerRel = "openvdb/include/openvdb/tree/RootNode.h"
           $header = Join-Path $libRoot $headerRel
 
-          if (-not (Test-Path $patchFile)) {
-            throw "Patch file not found: $patchFile"
+          if (-not (Test-Path $patchSource)) {
+            throw "Patch file not found: $patchSource"
           }
           if (-not (Test-Path $header)) {
             throw "OpenVDB header not found: $header"
@@ -133,6 +133,8 @@ jobs:
             "        };"
           ) -join "`n"
 
+          $convertLine = "            static inline ValueT convertValue(const OtherValueT& val) { return ValueT(val); }"
+
           function Get-BlockCount([string] $text, [string] $block) {
             return ([regex]::Matches($text, [regex]::Escape($block))).Count
           }
@@ -151,66 +153,114 @@ jobs:
             }
           }
 
-          $before = [System.IO.File]::ReadAllText($header)
-          $normalizedBefore = $before.Replace("`r`n", "`n")
+          # Read the patch, not the working-tree bytes. A Windows checkout can
+          # give the patch CRLF line endings, and git apply then fails on an LF
+          # header. Only the temporary copy is normalized.
+          $patchText = [System.IO.File]::ReadAllText($patchSource).Replace("`r`n", "`n")
+          if (-not $patchText.Contains("--- a/$headerRel")) {
+            throw "The patch does not target $headerRel. Stop without changing the header."
+          }
+          if ((Get-BlockCount $patchText "@@ ") -ne 1) {
+            throw "The patch must contain exactly one hunk. Stop without changing the header."
+          }
 
-          $originalCount = Get-BlockCount $normalizedBefore $originalLines
-          $patchedCount = Get-BlockCount $normalizedBefore $patchedLines
-          $alreadyPatched = $false
+          # Read the header and validate the original code. No change is made here.
+          $before = [System.IO.File]::ReadAllText($header)
+          $usesCrlf = $before.Contains("`r`n")
+          $normalized = $before.Replace("`r`n", "`n")
+
+          $originalCount = Get-BlockCount $normalized $originalLines
+          $patchedCount = Get-BlockCount $normalized $patchedLines
 
           if ($patchedCount -eq 1 -and $originalCount -eq 0) {
             # The header already has the fix. Never apply the patch a second time.
-            $alreadyPatched = $true
             Write-Host "OpenVDB RootNode.h is already patched. The patch is not applied again."
+            exit 0
           }
-          elseif ($originalCount -ne 1 -or $patchedCount -ne 0) {
-            throw "Expected OpenVDB 10.0.0 code not found exactly once in $headerRel (original blocks: $originalCount, patched blocks: $patchedCount). The bundled header does not match. Stop without changing it."
-          }
-
-          # A Windows checkout of the library can use CRLF line endings. The patch
-          # was validated against LF bytes, so make the header match first. This
-          # does not change any code, only line endings.
-          if ($before.Contains("`r`n")) {
-            [System.IO.File]::WriteAllText($header, $before.Replace("`r`n", "`n"))
-            Write-Host "Normalized $headerRel from CRLF to LF line endings."
+          if ($originalCount -ne 1 -or $patchedCount -ne 0) {
+            throw "Expected OpenVDB 10.0.0 code not found exactly once in $headerRel (original blocks: $originalCount, patched blocks: $patchedCount). The header does not match. Stop without changing it."
           }
 
-          if (-not $alreadyPatched) {
-            $checkExit = Invoke-Git @("-C", $libRoot, "apply", "--check", "-p1", $patchFile)
-            if ($checkExit -ne 0) {
-              throw "Patch check failed for $headerRel (git apply --check exit code $checkExit)."
-            }
+          # Test the patch on a temporary copy. The original header stays untouched.
+          $workRoot = Join-Path $env:RUNNER_TEMP "openvdb-patch"
+          $workHeader = Join-Path $workRoot $headerRel
+          $workPatch = Join-Path $workRoot "openvdb-rootnode-clangcl.patch"
 
-            $applyExit = Invoke-Git @("-C", $libRoot, "apply", "-p1", $patchFile)
-            if ($applyExit -ne 0) {
-              throw "Patch apply failed for $headerRel (git apply exit code $applyExit)."
-            }
+          Remove-Item -Recurse -Force $workRoot -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path (Split-Path $workHeader) | Out-Null
+          [System.IO.File]::WriteAllText($workHeader, $normalized)
+          [System.IO.File]::WriteAllText($workPatch, $patchText)
+
+          # core.autocrlf=false: git must not rewrite the temporary copy with CRLF
+          # line endings. The prepared copy is LF, and the result is written with
+          # the line endings of the original header at the end of this step.
+          $checkExit = Invoke-Git @("-C", $workRoot, "-c", "core.autocrlf=false", "apply", "--check", "-p1", $workPatch)
+          if ($checkExit -ne 0) {
+            throw "Patch check failed on the temporary copy (git apply --check exit code $checkExit). The original header was not changed: $headerRel"
           }
 
-          # Verify the result independently of git apply.
-          $after = [System.IO.File]::ReadAllText($header)
-          $normalizedAfter = $after.Replace("`r`n", "`n")
-
-          if ((Get-BlockCount $normalizedAfter $patchedLines) -ne 1) {
-            throw "Patched declarations are not present exactly once in $headerRel."
-          }
-          if ((Get-BlockCount $normalizedAfter $originalLines) -ne 0) {
-            throw "Original declarations are still present after patching: $headerRel"
-          }
-          if ((Get-BlockCount $normalizedAfter "            static inline ValueT convertValue(const OtherValueT& val) { return ValueT(val); }") -ne 1) {
-            throw "convertValue is not defined exactly once in $headerRel."
+          $applyExit = Invoke-Git @("-C", $workRoot, "-c", "core.autocrlf=false", "apply", "-p1", $workPatch)
+          if ($applyExit -ne 0) {
+            throw "Patch apply failed on the temporary copy (git apply exit code $applyExit). The original header was not changed: $headerRel"
           }
 
-          # A second application must be rejected, and must not change the file.
-          $secondCheck = Invoke-Git @("-C", $libRoot, "apply", "--check", "-p1", $patchFile)
+          # Verify the patched temporary copy, independent of git apply.
+          $tempAfter = [System.IO.File]::ReadAllText($workHeader)
+          $tempNormalized = $tempAfter.Replace("`r`n", "`n")
+          if ($tempNormalized.Contains("`r")) {
+            throw "The temporary copy has an unexpected carriage return. The original header was not changed: $headerRel"
+          }
+          if ((Get-BlockCount $tempNormalized $patchedLines) -ne 1) {
+            throw "Patched declarations are not present exactly once in the temporary copy. The original header was not changed: $headerRel"
+          }
+          if ((Get-BlockCount $tempNormalized $originalLines) -ne 0) {
+            throw "Original declarations are still present in the temporary copy. The original header was not changed: $headerRel"
+          }
+          if ((Get-BlockCount $tempNormalized $convertLine) -ne 1) {
+            throw "convertValue is not defined exactly once in the temporary copy. The original header was not changed: $headerRel"
+          }
+
+          $tempHash = (Get-FileHash $workHeader -Algorithm SHA256).Hash
+          $secondCheck = Invoke-Git @("-C", $workRoot, "-c", "core.autocrlf=false", "apply", "--check", "-p1", $workPatch)
           if ($secondCheck -eq 0) {
-            throw "The patch still applies after patching. The header might be corrupted: $headerRel"
+            throw "The patch still applies to the patched temporary copy. The patch might be corrupted: $headerRel"
           }
-          if ([System.IO.File]::ReadAllText($header) -ne $after) {
-            throw "The header changed during the repeated-apply check: $headerRel"
+          if ((Get-FileHash $workHeader -Algorithm SHA256).Hash -ne $tempHash) {
+            throw "The temporary copy changed during the repeated-apply check: $headerRel"
           }
 
-          Write-Host "OpenVDB RootNode.h check passed: fix present once, second apply rejected, file unchanged."
+          # Every check passed. Write the verified result to the real header and
+          # keep the line endings the original used. Restore the original bytes
+          # if the write or the read-back check fails.
+          $final = $tempNormalized
+          if ($usesCrlf) {
+            $final = $tempNormalized.Replace("`n", "`r`n")
+          }
+
+          try {
+            [System.IO.File]::WriteAllText($header, $final)
+            $written = [System.IO.File]::ReadAllText($header)
+            $writtenNormalized = $written.Replace("`r`n", "`n")
+            if ((Get-BlockCount $writtenNormalized $patchedLines) -ne 1) {
+              throw "The written header does not contain the patched declarations exactly once."
+            }
+            if ((Get-BlockCount $writtenNormalized $originalLines) -ne 0) {
+              throw "The written header still contains the original declarations."
+            }
+            if ((Get-BlockCount $writtenNormalized $convertLine) -ne 1) {
+              throw "convertValue is not defined exactly once in the written header."
+            }
+            if ($usesCrlf -and -not $written.Contains("`r`n")) {
+              throw "The written header lost its CRLF line endings."
+            }
+          }
+          catch {
+            [System.IO.File]::WriteAllText($header, $before)
+            throw "$($_.Exception.Message) The original header was restored: $headerRel"
+          }
+
+          Remove-Item -Recurse -Force $workRoot
+          Write-Host "OpenVDB RootNode.h patched and verified: fix present once, second apply rejected, line endings kept."
 
       - name: Patch profiling.cpp for MSVC 14.44 STL
         run: |
