@@ -19,9 +19,11 @@ jobs:
       - name: Patch GHOST_Wintab for MSVC 14.44
         run: |
           $file = "intern/ghost/intern/GHOST_Wintab.cc"
-          if (Test-Path $file) {
-            (Get-Content $file) -replace '\{([a-zA-Z0-9_]+),\s*([a-zA-Z0-9_]+)\}', '{static_cast<size_t>($1), $2}' | Set-Content $file
-          }
+          $lines = Get-Content $file
+          Write-Host "Sebelum patch (baris 191): $($lines[190])"
+          $lines[190] = $lines[190] -replace '\{([^,]+),', '{static_cast<size_t>($1),'
+          Write-Host "Sesudah patch (baris 191): $($lines[190])"
+          $lines | Set-Content $file
 
       - name: Configure & Build Blender
         env:
