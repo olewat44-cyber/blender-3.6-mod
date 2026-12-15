@@ -116,6 +116,148 @@ jobs:
 
           Write-Host "Library check passed: $($binaries.Count) binaries, no LFS pointers."
 
+      - name: Diagnose OpenUSD VtArray symbols (usd_ms.lib / usd_ms.dll)
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          $libRoot = (Resolve-Path "../lib/win64_vc15").Path
+          $usdLib = Join-Path $libRoot "usd/lib/usd_ms.lib"
+          $usdDll = Join-Path $libRoot "usd/lib/usd_ms.dll"
+          $usdLibD = Join-Path $libRoot "usd/lib/usd_ms_d.lib"
+          $usdDllD = Join-Path $libRoot "usd/lib/usd_ms_d.dll"
+
+          Write-Host "===== OpenUSD symbol diagnostic ====="
+          Write-Host "Library root: $libRoot"
+          foreach ($f in @($usdLib, $usdDll, $usdLibD, $usdDllD)) {
+            if (Test-Path $f) {
+              $item = Get-Item $f
+              $hash = (Get-FileHash $f -Algorithm SHA256).Hash
+              Write-Host ("FILE {0} size={1} sha256={2}" -f $f, $item.Length, $hash)
+            }
+            else {
+              Write-Host "MISSING FILE: $f"
+            }
+          }
+          Write-Host "--- usd/lib listing ---"
+          Get-ChildItem (Join-Path $libRoot "usd/lib") -File | ForEach-Object { Write-Host ("  {0} ({1} bytes)" -f $_.Name, $_.Length) }
+
+          # Locate a symbol tool. dumpbin ships with Visual Studio but is often
+          # not on PATH in GitHub Actions pwsh steps, so fall back to vswhere.
+          $dumpbin = $null
+          $llvmNm = $null
+          $llvmReadobj = $null
+          $cmd = Get-Command dumpbin -ErrorAction SilentlyContinue
+          if ($cmd) { $dumpbin = $cmd.Source }
+          $cmd = Get-Command llvm-nm -ErrorAction SilentlyContinue
+          if ($cmd) { $llvmNm = $cmd.Source }
+          $cmd = Get-Command llvm-readobj -ErrorAction SilentlyContinue
+          if ($cmd) { $llvmReadobj = $cmd.Source }
+          if (-not $dumpbin -or -not $llvmNm -or -not $llvmReadobj) {
+            $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
+            if (Test-Path $vswhere) {
+              $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+              if ($vsRoot) {
+                Write-Host "Visual Studio root (vswhere): $vsRoot"
+                if (-not $dumpbin) {
+                  $cand = Get-ChildItem (Join-Path $vsRoot "VC/Tools/MSVC") -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "Hostx64\\x64\\dumpbin\.exe$" } | Select-Object -First 1
+                  if ($cand) { $dumpbin = $cand.FullName }
+                }
+                if (-not $llvmNm) {
+                  $cand = Get-ChildItem (Join-Path $vsRoot "VC/Tools/Llvm") -Recurse -Filter "llvm-nm.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+                  if ($cand) { $llvmNm = $cand.FullName }
+                }
+                if (-not $llvmReadobj) {
+                  $cand = Get-ChildItem (Join-Path $vsRoot "VC/Tools/Llvm") -Recurse -Filter "llvm-readobj.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+                  if ($cand) { $llvmReadobj = $cand.FullName }
+                }
+              }
+            }
+          }
+          Write-Host ("dumpbin: {0}" -f $(if ($dumpbin) { $dumpbin } else { "NOT FOUND" }))
+          Write-Host ("llvm-nm: {0}" -f $(if ($llvmNm) { $llvmNm } else { "NOT FOUND" }))
+          Write-Host ("llvm-readobj: {0}" -f $(if ($llvmReadobj) { $llvmReadobj } else { "NOT FOUND" }))
+
+          if (-not $dumpbin -and -not $llvmNm) {
+            Write-Host "::warning::No symbol tool found (dumpbin and llvm-nm both missing). The symbol check was NOT performed. No result is assumed."
+            $global:LASTEXITCODE = 0
+            exit 0
+          }
+
+          # Substrings that match both mangled and demangled names. The exact
+          # mangled spelling is printed in the matching lines below.
+          $patterns = @("_DetachIfNotUnique", "_AllocateNew", "_DecRef", "VtArray", "Vec3f", "??1")
+          $patternRegex = ($patterns -join "|")
+
+          function Run-Capture([string] $exe, [string[]] $argList) {
+            Write-Host ("RUN: {0} {1}" -f $exe, ($argList -join " "))
+            $out = & $exe @argList 2>&1 | ForEach-Object { "$_" }
+            $code = $LASTEXITCODE
+            Write-Host ("  exit code: {0} ; output lines: {1}" -f $code, @($out).Count)
+            return @($out)
+          }
+
+          function Show-Matches([string] $label, [string[]] $lines) {
+            Write-Host "--- $label : matching lines ---"
+            $hits = @($lines | Where-Object { $_ -match $patternRegex })
+            if ($hits.Count -gt 0) {
+              $hits | ForEach-Object { Write-Host $_ }
+            }
+            else {
+              Write-Host "  (no matching lines)"
+            }
+            Write-Host ("  match count: {0}" -f $hits.Count)
+            return $hits
+          }
+
+          $libHits = @()
+          $dllHits = @()
+
+          if ($dumpbin -and (Test-Path $usdLib)) {
+            $o = Run-Capture $dumpbin @("/nologo", "/symbols", $usdLib)
+            $libHits += Show-Matches "dumpbin /symbols usd_ms.lib" $o
+            $o = Run-Capture $dumpbin @("/nologo", "/linkermember:2", $usdLib)
+            $libHits += Show-Matches "dumpbin /linkermember:2 usd_ms.lib (public symbols)" $o
+            $o = Run-Capture $dumpbin @("/nologo", "/imports", $usdLib)
+            Write-Host "--- dumpbin /imports usd_ms.lib (first 40 lines; import descriptor names the DLL) ---"
+            $o | Select-Object -First 40 | ForEach-Object { Write-Host $_ }
+            $o = Run-Capture $dumpbin @("/nologo", "/headers", $usdLib)
+            Write-Host "--- dumpbin /headers usd_ms.lib (first 60 lines) ---"
+            $o | Select-Object -First 60 | ForEach-Object { Write-Host $_ }
+          }
+          if ($dumpbin -and (Test-Path $usdDll)) {
+            $o = Run-Capture $dumpbin @("/nologo", "/exports", $usdDll)
+            $dllHits += Show-Matches "dumpbin /exports usd_ms.dll" $o
+            $o = Run-Capture $dumpbin @("/nologo", "/dependents", $usdDll)
+            Write-Host "--- dumpbin /dependents usd_ms.dll ---"
+            $o | ForEach-Object { Write-Host $_ }
+            $o = Run-Capture $dumpbin @("/nologo", "/headers", $usdDll)
+            Write-Host "--- dumpbin /headers usd_ms.dll (first 60 lines; compare machine + time/date stamp with the .lib above) ---"
+            $o | Select-Object -First 60 | ForEach-Object { Write-Host $_ }
+          }
+          if ($llvmNm -and (Test-Path $usdLib)) {
+            $o = Run-Capture $llvmNm @("-C", $usdLib)
+            $libHits += Show-Matches "llvm-nm -C usd_ms.lib (demangled)" $o
+          }
+          if ($llvmNm -and (Test-Path $usdDll)) {
+            $o = Run-Capture $llvmNm @("-C", "--defined-only", $usdDll)
+            $dllHits += Show-Matches "llvm-nm -C --defined-only usd_ms.dll (demangled)" $o
+          }
+          if ($llvmReadobj -and (Test-Path $usdDll)) {
+            $o = Run-Capture $llvmReadobj @("--coff-exports", $usdDll)
+            $dllHits += Show-Matches "llvm-readobj --coff-exports usd_ms.dll" $o
+          }
+
+          Write-Host "===== SUMMARY (hit counts only; exact symbol spellings are in the matching lines above) ====="
+          foreach ($p in $patterns) {
+            $lc = @($libHits | Where-Object { $_ -match $p }).Count
+            $dc = @($dllHits | Where-Object { $_ -match $p }).Count
+            Write-Host ("{0,-22} usd_ms.lib hits={1}  usd_ms.dll hits={2}" -f $p, $lc, $dc)
+          }
+          Write-Host "Required symbols: VtArray<int>::_DetachIfNotUnique, VtArray<int>::~VtArray, VtArray<GfVec3f>::operator=, VtArray<GfVec3f>::_AllocateNew, VtArray<GfVec3f>::_DecRef."
+          Write-Host "This diagnostic step does not fail the build. Read the matching lines and the summary above."
+          $global:LASTEXITCODE = 0
+          exit 0
+
       - name: Patch OpenVDB RootNode.h for ClangCL
         run: |
           $ErrorActionPreference = "Stop"
