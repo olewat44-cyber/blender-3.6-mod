@@ -48,6 +48,18 @@ void parallel_for_each(Range &&range, const Function &function)
 #endif
 }
 
+template<typename Iterator, typename Function>
+void parallel_for_each(Iterator first, Iterator last, const Function &function)
+{
+#ifdef WITH_TBB
+  tbb::parallel_for_each(first, last, function);
+#else
+  for (auto it = first; it != last; ++it) {
+    function(*it);
+  }
+#endif
+}
+
 template<typename Function>
 void parallel_for(IndexRange range, int64_t grain_size, const Function &function)
 {

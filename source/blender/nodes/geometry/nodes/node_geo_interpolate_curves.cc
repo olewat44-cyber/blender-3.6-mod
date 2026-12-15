@@ -113,7 +113,8 @@ static Map<int, KDTree_3d *> build_kdtrees_for_root_positions(
       BLI_kdtree_3d_insert(kdtree, curve_i, root_pos);
     }
   }
-  threading::parallel_for_each(kdtrees.values(),
+  threading::parallel_for_each(kdtrees.values().begin(),
+                               kdtrees.values().end(),
                                [](KDTree_3d *kdtree) { BLI_kdtree_3d_balance(kdtree); });
   return kdtrees;
 }
