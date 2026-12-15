@@ -381,7 +381,17 @@ endif()
 if(WITH_IMAGE_WEBP)
   set(WEBP_INCLUDE_DIRS ${LIBDIR}/webp/include)
   set(WEBP_ROOT_DIR ${LIBDIR}/webp)
-  set(WEBP_LIBRARIES ${LIBDIR}/webp/lib/webp.lib ${LIBDIR}/webp/lib/webpdemux.lib ${LIBDIR}/webp/lib/webpmux.lib)
+  # The 3.6 lib folder ships libwebp 1.3.2 with "lib"-prefixed names
+  # (libwebp.lib etc., see webp/lib/pkgconfig/*.pc in lib-windows_x64
+  # branch blender-v3.6-release). libwebp needs libsharpyuv (its
+  # pkg-config Requires.private and the WebP::webp CMake target both
+  # require it), so link it too. Fall back to the pre-3.6 unprefixed
+  # names for older lib folders.
+  if(EXISTS ${LIBDIR}/webp/lib/libwebp.lib)
+    set(WEBP_LIBRARIES ${LIBDIR}/webp/lib/libwebpdemux.lib ${LIBDIR}/webp/lib/libwebpmux.lib ${LIBDIR}/webp/lib/libwebp.lib ${LIBDIR}/webp/lib/libsharpyuv.lib)
+  else()
+    set(WEBP_LIBRARIES ${LIBDIR}/webp/lib/webp.lib ${LIBDIR}/webp/lib/webpdemux.lib ${LIBDIR}/webp/lib/webpmux.lib)
+  endif()
   set(WEBP_FOUND ON)
 endif()
 

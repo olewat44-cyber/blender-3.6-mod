@@ -49,6 +49,39 @@ jobs:
             "$libRoot/pthreads/lib/pthreadVC3.lib"
           )
 
+          # WebP explicitly. The generic sweep below only reports files
+          # that exist as LFS pointers. If the WebP branch of the lib
+          # repo is missing or its LFS objects were not pulled, CMake
+          # points at libwebp*.lib and the link step fails late with
+          # "could not open ... libwebp.lib". Check the headers too:
+          # CMake only auto-enables WITH_IMAGE_WEBP when the webp folder
+          # exists, and the folder can exist with empty lib/ content.
+          $webpRequired = @(
+            "$libRoot/webp/include/webp/decode.h",
+            "$libRoot/webp/include/webp/encode.h",
+            "$libRoot/webp/include/webp/types.h",
+            "$libRoot/webp/lib/libwebp.lib",
+            "$libRoot/webp/lib/libwebpdemux.lib",
+            "$libRoot/webp/lib/libwebpmux.lib",
+            "$libRoot/webp/lib/libsharpyuv.lib"
+          )
+
+          foreach ($file in $webpRequired) {
+            if (-not (Test-Path $file)) {
+              throw "Required WebP library file is missing: $file. Run git lfs pull in ../lib/win64_vc15 and check branch blender-v3.6-release (libwebp 1.3.2, files are libwebp.lib/libwebpdemux.lib/libwebpmux.lib/libsharpyuv.lib)."
+            }
+            $item = Get-Item $file
+            if ($item.Extension -eq ".lib" -and $item.Length -lt 512) {
+              $head = [System.Text.Encoding]::ASCII.GetString(
+                [System.IO.File]::ReadAllBytes($file)[0..200]
+              )
+              if ($head -like "version https://git-lfs.github.com/spec/v1*") {
+                throw "Git LFS pointer file found instead of binary (WebP): $file. Run git lfs pull in ../lib/win64_vc15."
+              }
+              throw "WebP library file is too small to be usable: $file ($($item.Length) bytes)"
+            }
+          }
+
           foreach ($file in $required) {
             if (-not (Test-Path $file)) {
               throw "Required library file is missing: $file"
