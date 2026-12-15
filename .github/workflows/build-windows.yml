@@ -183,10 +183,11 @@ jobs:
             exit 0
           }
 
-          # Substrings that match both mangled and demangled names. The exact
-          # mangled spelling is printed in the matching lines below.
+          # Literal substrings that match both mangled and demangled names.
+          # Use plain text search (IndexOf, OrdinalIgnoreCase) per pattern,
+          # never a regex: "??1" is a regex quantifier error ('Quantifier
+          # {x,y} following nothing'), not text. "??1" must stay literal.
           $patterns = @("_DetachIfNotUnique", "_AllocateNew", "_DecRef", "VtArray", "Vec3f", "??1")
-          $patternRegex = ($patterns -join "|")
 
           function Run-Capture([string] $exe, [string[]] $argList) {
             Write-Host ("RUN: {0} {1}" -f $exe, ($argList -join " "))
@@ -197,25 +198,48 @@ jobs:
           }
 
           function Show-Matches([string] $label, [string[]] $lines) {
-            Write-Host "--- $label : matching lines ---"
-            $hits = @($lines | Where-Object { $_ -match $patternRegex })
-            if ($hits.Count -gt 0) {
-              $hits | ForEach-Object { Write-Host $_ }
+            Write-Host "--- $label : matching lines (literal search, max 20 examples per pattern) ---"
+            $allHits = @()
+            foreach ($pattern in $patterns) {
+              $hits = @()
+              $filterErrors = 0
+              foreach ($line in @($lines)) {
+                try {
+                  if ($null -ne $line -and ([string] $line).IndexOf($pattern, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    $hits += [string] $line
+                  }
+                }
+                catch {
+                  $filterErrors++
+                  Write-Host "::warning::Literal filter failed for pattern '$pattern' in $label : $($_.Exception.Message)"
+                }
+              }
+              if ($filterErrors -gt 0) {
+                Write-Host ("  pattern {0} : FILTER ERROR hits={1} errors={2} (count unreliable, do not read as 0)" -f $pattern, $hits.Count, $filterErrors)
+              }
+              else {
+                Write-Host ("  pattern {0} : {1} match(es)" -f $pattern, $hits.Count)
+              }
+              $hits | Select-Object -First 20 | ForEach-Object { Write-Host "    $_" }
+              if ($hits.Count -gt 20) {
+                Write-Host ("    ... ({0} more not shown)" -f ($hits.Count - 20))
+              }
+              $allHits += $hits
             }
-            else {
-              Write-Host "  (no matching lines)"
-            }
-            Write-Host ("  match count: {0}" -f $hits.Count)
-            return $hits
+            return $allHits
           }
 
           $libHits = @()
           $dllHits = @()
+          $libAllLines = @()
+          $dllAllLines = @()
 
           if ($dumpbin -and (Test-Path $usdLib)) {
             $o = Run-Capture $dumpbin @("/nologo", "/symbols", $usdLib)
+            $libAllLines += @($o)
             $libHits += Show-Matches "dumpbin /symbols usd_ms.lib" $o
             $o = Run-Capture $dumpbin @("/nologo", "/linkermember:2", $usdLib)
+            $libAllLines += @($o)
             $libHits += Show-Matches "dumpbin /linkermember:2 usd_ms.lib (public symbols)" $o
             $o = Run-Capture $dumpbin @("/nologo", "/imports", $usdLib)
             Write-Host "--- dumpbin /imports usd_ms.lib (first 40 lines; import descriptor names the DLL) ---"
@@ -226,6 +250,7 @@ jobs:
           }
           if ($dumpbin -and (Test-Path $usdDll)) {
             $o = Run-Capture $dumpbin @("/nologo", "/exports", $usdDll)
+            $dllAllLines += @($o)
             $dllHits += Show-Matches "dumpbin /exports usd_ms.dll" $o
             $o = Run-Capture $dumpbin @("/nologo", "/dependents", $usdDll)
             Write-Host "--- dumpbin /dependents usd_ms.dll ---"
@@ -236,22 +261,45 @@ jobs:
           }
           if ($llvmNm -and (Test-Path $usdLib)) {
             $o = Run-Capture $llvmNm @("-C", $usdLib)
+            $libAllLines += @($o)
             $libHits += Show-Matches "llvm-nm -C usd_ms.lib (demangled)" $o
           }
           if ($llvmNm -and (Test-Path $usdDll)) {
             $o = Run-Capture $llvmNm @("-C", "--defined-only", $usdDll)
+            $dllAllLines += @($o)
             $dllHits += Show-Matches "llvm-nm -C --defined-only usd_ms.dll (demangled)" $o
           }
           if ($llvmReadobj -and (Test-Path $usdDll)) {
             $o = Run-Capture $llvmReadobj @("--coff-exports", $usdDll)
+            $dllAllLines += @($o)
             $dllHits += Show-Matches "llvm-readobj --coff-exports usd_ms.dll" $o
           }
 
-          Write-Host "===== SUMMARY (hit counts only; exact symbol spellings are in the matching lines above) ====="
+          Write-Host "===== SUMMARY (literal per-pattern counts from all captured lines; exact spellings are above) ====="
           foreach ($p in $patterns) {
-            $lc = @($libHits | Where-Object { $_ -match $p }).Count
-            $dc = @($dllHits | Where-Object { $_ -match $p }).Count
-            Write-Host ("{0,-22} usd_ms.lib hits={1}  usd_ms.dll hits={2}" -f $p, $lc, $dc)
+            $libCount = 0; $libErrors = 0
+            foreach ($line in @($libAllLines)) {
+              try {
+                if ($null -ne $line -and ([string] $line).IndexOf($p, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $libCount++ }
+              }
+              catch {
+                $libErrors++
+                Write-Host "::warning::Literal filter failed for pattern '$p' on usd_ms.lib in summary : $($_.Exception.Message)"
+              }
+            }
+            $dllCount = 0; $dllErrors = 0
+            foreach ($line in @($dllAllLines)) {
+              try {
+                if ($null -ne $line -and ([string] $line).IndexOf($p, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $dllCount++ }
+              }
+              catch {
+                $dllErrors++
+                Write-Host "::warning::Literal filter failed for pattern '$p' on usd_ms.dll in summary : $($_.Exception.Message)"
+              }
+            }
+            $libText = if ($libErrors -gt 0) { "FILTER_ERROR errors=$libErrors hits=$libCount" } else { "hits=$libCount" }
+            $dllText = if ($dllErrors -gt 0) { "FILTER_ERROR errors=$dllErrors hits=$dllCount" } else { "hits=$dllCount" }
+            Write-Host ("{0,-22} usd_ms.lib {1}  usd_ms.dll {2}" -f $p, $libText, $dllText)
           }
           Write-Host "Required symbols: VtArray<int>::_DetachIfNotUnique, VtArray<int>::~VtArray, VtArray<GfVec3f>::operator=, VtArray<GfVec3f>::_AllocateNew, VtArray<GfVec3f>::_DecRef."
           Write-Host "This diagnostic step does not fail the build. Read the matching lines and the summary above."
