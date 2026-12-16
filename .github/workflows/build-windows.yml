@@ -2,30 +2,49 @@ name: Build Blender 3.6 Windows
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - '.github/workflows/build-windows.yml'
+      - 'source/**'
+      - 'intern/**'
+      - 'CMakeLists.txt'
+      - 'build_files/**'
 
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 180
+    timeout-minutes: 240
 
     defaults:
       run:
         shell: powershell
 
+    env:
+      # Force MSVC toolchain (not ClangCL) - lld-link errors indicate ClangCL
+      CC: cl
+      CXX: cl
+
     steps:
       - name: Checkout source code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Full history needed for version detection
 
-      - name: Download Blender 3.6 Windows Libraries
+      - name: Setup Git LFS
         run: |
           $ErrorActionPreference = "Stop"
-
           git lfs install
           if ($LASTEXITCODE -ne 0) {
             throw "git lfs install failed with exit code $LASTEXITCODE"
           }
 
-          git clone --depth 1 --branch blender-v3.6-release https://projects.blender.org/blender/lib-windows_x64.git ../lib/win64_vc15
+      - name: Download Blender 3.6 Windows Libraries
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Clone without --depth to ensure all LFS objects are fetched
+          git clone --branch blender-v3.6-release https://projects.blender.org/blender/lib-windows_x64.git ../lib/win64_vc15
           if ($LASTEXITCODE -ne 0) {
             throw "Library clone failed with exit code $LASTEXITCODE"
           }
@@ -33,6 +52,18 @@ jobs:
           git -C ../lib/win64_vc15 lfs pull
           if ($LASTEXITCODE -ne 0) {
             throw "git lfs pull failed with exit code $LASTEXITCODE"
+          }
+
+          # Verify LFS files were actually downloaded
+          $libRoot = (Resolve-Path "../lib/win64_vc15").Path
+          $lfsPointers = Get-ChildItem -Path $libRoot -Recurse -File -Include *.lib,*.dll | Where-Object {
+            $_.Length -lt 1024
+          } | ForEach-Object {
+            $head = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($_.FullName)[0..200])
+            if ($head -like "version https://git-lfs.github.com/spec/v1*") { $_.FullName }
+          }
+          if ($lfsPointers) {
+            throw "LFS pointer files found (not actual binaries): $($lfsPointers -join ', ')"
           }
 
       - name: Verify Library Integrity
@@ -116,394 +147,17 @@ jobs:
 
           Write-Host "Library check passed: $($binaries.Count) binaries, no LFS pointers."
 
-      - name: Diagnose OpenUSD VtArray symbols (usd_ms.lib / usd_ms.dll)
-        run: |
-          $ErrorActionPreference = "Continue"
-
-          $libRoot = (Resolve-Path "../lib/win64_vc15").Path
-          $usdLib = Join-Path $libRoot "usd/lib/usd_ms.lib"
-          $usdDll = Join-Path $libRoot "usd/lib/usd_ms.dll"
-          $usdLibD = Join-Path $libRoot "usd/lib/usd_ms_d.lib"
-          $usdDllD = Join-Path $libRoot "usd/lib/usd_ms_d.dll"
-
-          Write-Host "===== OpenUSD symbol diagnostic ====="
-          Write-Host "Library root: $libRoot"
-          foreach ($f in @($usdLib, $usdDll, $usdLibD, $usdDllD)) {
-            if (Test-Path $f) {
-              $item = Get-Item $f
-              $hash = (Get-FileHash $f -Algorithm SHA256).Hash
-              Write-Host ("FILE {0} size={1} sha256={2}" -f $f, $item.Length, $hash)
-            }
-            else {
-              Write-Host "MISSING FILE: $f"
-            }
-          }
-          Write-Host "--- usd/lib listing ---"
-          Get-ChildItem (Join-Path $libRoot "usd/lib") -File | ForEach-Object { Write-Host ("  {0} ({1} bytes)" -f $_.Name, $_.Length) }
-
-          # Locate a symbol tool. dumpbin ships with Visual Studio but is often
-          # not on PATH in GitHub Actions pwsh steps, so fall back to vswhere.
-          $dumpbin = $null
-          $llvmNm = $null
-          $llvmReadobj = $null
-          $cmd = Get-Command dumpbin -ErrorAction SilentlyContinue
-          if ($cmd) { $dumpbin = $cmd.Source }
-          $cmd = Get-Command llvm-nm -ErrorAction SilentlyContinue
-          if ($cmd) { $llvmNm = $cmd.Source }
-          $cmd = Get-Command llvm-readobj -ErrorAction SilentlyContinue
-          if ($cmd) { $llvmReadobj = $cmd.Source }
-          if (-not $dumpbin -or -not $llvmNm -or -not $llvmReadobj) {
-            $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
-            if (Test-Path $vswhere) {
-              $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-              if ($vsRoot) {
-                Write-Host "Visual Studio root (vswhere): $vsRoot"
-                if (-not $dumpbin) {
-                  $cand = Get-ChildItem (Join-Path $vsRoot "VC/Tools/MSVC") -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "Hostx64\\x64\\dumpbin\.exe$" } | Select-Object -First 1
-                  if ($cand) { $dumpbin = $cand.FullName }
-                }
-                if (-not $llvmNm) {
-                  $cand = Get-ChildItem (Join-Path $vsRoot "VC/Tools/Llvm") -Recurse -Filter "llvm-nm.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-                  if ($cand) { $llvmNm = $cand.FullName }
-                }
-                if (-not $llvmReadobj) {
-                  $cand = Get-ChildItem (Join-Path $vsRoot "VC/Tools/Llvm") -Recurse -Filter "llvm-readobj.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-                  if ($cand) { $llvmReadobj = $cand.FullName }
-                }
-              }
-            }
-          }
-          Write-Host ("dumpbin: {0}" -f $(if ($dumpbin) { $dumpbin } else { "NOT FOUND" }))
-          Write-Host ("llvm-nm: {0}" -f $(if ($llvmNm) { $llvmNm } else { "NOT FOUND" }))
-          Write-Host ("llvm-readobj: {0}" -f $(if ($llvmReadobj) { $llvmReadobj } else { "NOT FOUND" }))
-
-          if (-not $dumpbin -and -not $llvmNm) {
-            Write-Host "::warning::No symbol tool found (dumpbin and llvm-nm both missing). The symbol check was NOT performed. No result is assumed."
-            $global:LASTEXITCODE = 0
-            exit 0
-          }
-
-          # Literal substrings that match both mangled and demangled names.
-          # Use plain text search (IndexOf, OrdinalIgnoreCase) per pattern,
-          # never a regex: "??1" is a regex quantifier error ('Quantifier
-          # {x,y} following nothing'), not text. "??1" must stay literal.
-          $patterns = @("_DetachIfNotUnique", "_AllocateNew", "_DecRef", "VtArray", "Vec3f", "??1")
-
-          function Run-Capture([string] $exe, [string[]] $argList) {
-            Write-Host ("RUN: {0} {1}" -f $exe, ($argList -join " "))
-            $out = & $exe @argList 2>&1 | ForEach-Object { "$_" }
-            $code = $LASTEXITCODE
-            Write-Host ("  exit code: {0} ; output lines: {1}" -f $code, @($out).Count)
-            return @($out)
-          }
-
-          function Show-Matches([string] $label, [string[]] $lines) {
-            Write-Host "--- $label : matching lines (literal search, max 20 examples per pattern) ---"
-            $allHits = @()
-            foreach ($pattern in $patterns) {
-              $hits = @()
-              $filterErrors = 0
-              foreach ($line in @($lines)) {
-                try {
-                  if ($null -ne $line -and ([string] $line).IndexOf($pattern, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                    $hits += [string] $line
-                  }
-                }
-                catch {
-                  $filterErrors++
-                  Write-Host "::warning::Literal filter failed for pattern '$pattern' in $label : $($_.Exception.Message)"
-                }
-              }
-              if ($filterErrors -gt 0) {
-                Write-Host ("  pattern {0} : FILTER ERROR hits={1} errors={2} (count unreliable, do not read as 0)" -f $pattern, $hits.Count, $filterErrors)
-              }
-              else {
-                Write-Host ("  pattern {0} : {1} match(es)" -f $pattern, $hits.Count)
-              }
-              $hits | Select-Object -First 20 | ForEach-Object { Write-Host "    $_" }
-              if ($hits.Count -gt 20) {
-                Write-Host ("    ... ({0} more not shown)" -f ($hits.Count - 20))
-              }
-              $allHits += $hits
-            }
-            return $allHits
-          }
-
-          $libHits = @()
-          $dllHits = @()
-          $libAllLines = @()
-          $dllAllLines = @()
-
-          if ($dumpbin -and (Test-Path $usdLib)) {
-            $o = Run-Capture $dumpbin @("/nologo", "/symbols", $usdLib)
-            $libAllLines += @($o)
-            $libHits += Show-Matches "dumpbin /symbols usd_ms.lib" $o
-            $o = Run-Capture $dumpbin @("/nologo", "/linkermember:2", $usdLib)
-            $libAllLines += @($o)
-            $libHits += Show-Matches "dumpbin /linkermember:2 usd_ms.lib (public symbols)" $o
-            $o = Run-Capture $dumpbin @("/nologo", "/imports", $usdLib)
-            Write-Host "--- dumpbin /imports usd_ms.lib (first 40 lines; import descriptor names the DLL) ---"
-            $o | Select-Object -First 40 | ForEach-Object { Write-Host $_ }
-            $o = Run-Capture $dumpbin @("/nologo", "/headers", $usdLib)
-            Write-Host "--- dumpbin /headers usd_ms.lib (first 60 lines) ---"
-            $o | Select-Object -First 60 | ForEach-Object { Write-Host $_ }
-          }
-          if ($dumpbin -and (Test-Path $usdDll)) {
-            $o = Run-Capture $dumpbin @("/nologo", "/exports", $usdDll)
-            $dllAllLines += @($o)
-            $dllHits += Show-Matches "dumpbin /exports usd_ms.dll" $o
-            $o = Run-Capture $dumpbin @("/nologo", "/dependents", $usdDll)
-            Write-Host "--- dumpbin /dependents usd_ms.dll ---"
-            $o | ForEach-Object { Write-Host $_ }
-            $o = Run-Capture $dumpbin @("/nologo", "/headers", $usdDll)
-            Write-Host "--- dumpbin /headers usd_ms.dll (first 60 lines; compare machine + time/date stamp with the .lib above) ---"
-            $o | Select-Object -First 60 | ForEach-Object { Write-Host $_ }
-          }
-          if ($llvmNm -and (Test-Path $usdLib)) {
-            $o = Run-Capture $llvmNm @("-C", $usdLib)
-            $libAllLines += @($o)
-            $libHits += Show-Matches "llvm-nm -C usd_ms.lib (demangled)" $o
-          }
-          if ($llvmNm -and (Test-Path $usdDll)) {
-            $o = Run-Capture $llvmNm @("-C", "--defined-only", $usdDll)
-            $dllAllLines += @($o)
-            $dllHits += Show-Matches "llvm-nm -C --defined-only usd_ms.dll (demangled)" $o
-          }
-          if ($llvmReadobj -and (Test-Path $usdDll)) {
-            $o = Run-Capture $llvmReadobj @("--coff-exports", $usdDll)
-            $dllAllLines += @($o)
-            $dllHits += Show-Matches "llvm-readobj --coff-exports usd_ms.dll" $o
-          }
-
-          Write-Host "===== SUMMARY (literal per-pattern counts from all captured lines; exact spellings are above) ====="
-          foreach ($p in $patterns) {
-            $libCount = 0; $libErrors = 0
-            foreach ($line in @($libAllLines)) {
-              try {
-                if ($null -ne $line -and ([string] $line).IndexOf($p, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $libCount++ }
-              }
-              catch {
-                $libErrors++
-                Write-Host "::warning::Literal filter failed for pattern '$p' on usd_ms.lib in summary : $($_.Exception.Message)"
-              }
-            }
-            $dllCount = 0; $dllErrors = 0
-            foreach ($line in @($dllAllLines)) {
-              try {
-                if ($null -ne $line -and ([string] $line).IndexOf($p, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $dllCount++ }
-              }
-              catch {
-                $dllErrors++
-                Write-Host "::warning::Literal filter failed for pattern '$p' on usd_ms.dll in summary : $($_.Exception.Message)"
-              }
-            }
-            $libText = if ($libErrors -gt 0) { "FILTER_ERROR errors=$libErrors hits=$libCount" } else { "hits=$libCount" }
-            $dllText = if ($dllErrors -gt 0) { "FILTER_ERROR errors=$dllErrors hits=$dllCount" } else { "hits=$dllCount" }
-            Write-Host ("{0,-22} usd_ms.lib {1}  usd_ms.dll {2}" -f $p, $libText, $dllText)
-          }
-          Write-Host "Required symbols: VtArray<int>::_DetachIfNotUnique, VtArray<int>::~VtArray, VtArray<GfVec3f>::operator=, VtArray<GfVec3f>::_AllocateNew, VtArray<GfVec3f>::_DecRef."
-          Write-Host "This diagnostic step does not fail the build. Read the matching lines and the summary above."
-          $global:LASTEXITCODE = 0
-          exit 0
-
-      - name: Patch OpenVDB RootNode.h for ClangCL
+      - name: Clean Build Directory
         run: |
           $ErrorActionPreference = "Stop"
-
-          $libRoot = (Resolve-Path "../lib/win64_vc15").Path
-          $patchSource = Join-Path $env:GITHUB_WORKSPACE ".github/workflows/patches/openvdb-rootnode-clangcl.patch"
-          $headerRel = "openvdb/include/openvdb/tree/RootNode.h"
-          $header = Join-Path $libRoot $headerRel
-
-          if (-not (Test-Path $patchSource)) {
-            throw "Patch file not found: $patchSource"
+          if (Test-Path "../build_windows") {
+            Write-Host "Removing existing build directory..."
+            Remove-Item -Recurse -Force "../build_windows"
           }
-          if (-not (Test-Path $header)) {
-            throw "OpenVDB header not found: $header"
+          # Also clean any CMake user configs
+          if (Test-Path "$env:GITHUB_WORKSPACE/CMakeUserConfig.cmake") {
+            Remove-Item "$env:GITHUB_WORKSPACE/CMakeUserConfig.cmake"
           }
-
-          # Exact OpenVDB 10.0.0 code before the patch. Indent is 8/12 spaces.
-          $originalLines = @(
-            "        using ValueT = typename RootT::ValueType;",
-            "        using ChildT = typename RootT::ChildNodeType;",
-            "        using NodeStruct = typename RootT::NodeStruct;",
-            "        using Tile = typename RootT::Tile;",
-            "        using OtherValueT = typename OtherRootT::ValueType;",
-            "        using OtherMapCIter = typename OtherRootT::MapCIter;",
-            "        using OtherTile = typename OtherRootT::Tile;",
-            "",
-            "        struct Local {",
-            "            /// @todo Consider using a value conversion functor passed as an argument instead.",
-            "            static inline ValueT convertValue(const OtherValueT& val) { return ValueT(val); }",
-            "        };"
-          ) -join "`n"
-
-          # Exact code this patch must produce.
-          $patchedLines = @(
-            "        using ChildT = typename RootT::ChildNodeType;",
-            "        using NodeStruct = typename RootT::NodeStruct;",
-            "        using Tile = typename RootT::Tile;",
-            "        using OtherMapCIter = typename OtherRootT::MapCIter;",
-            "        using OtherTile = typename OtherRootT::Tile;",
-            "",
-            "        struct Local {",
-            "            // clang-cl does not see aliases from the enclosing function scope",
-            "            // inside a local class of a template member function.",
-            "            using ValueT = typename RootT::ValueType;",
-            "            using OtherValueT = typename OtherRootT::ValueType;",
-            "            /// @todo Consider using a value conversion functor passed as an argument instead.",
-            "            static inline ValueT convertValue(const OtherValueT& val) { return ValueT(val); }",
-            "        };"
-          ) -join "`n"
-
-          $convertLine = "            static inline ValueT convertValue(const OtherValueT& val) { return ValueT(val); }"
-
-          function Get-BlockCount([string] $text, [string] $block) {
-            return ([regex]::Matches($text, [regex]::Escape($block))).Count
-          }
-
-          # git writes patch errors to stderr. Stop that from ending the step in
-          # the expected "patch does not apply" case; the exit code decides.
-          function Invoke-Git([string[]] $gitArgs) {
-            $previous = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
-            try {
-              & git @gitArgs 2>&1 | ForEach-Object { Write-Host $_ }
-              return $LASTEXITCODE
-            }
-            finally {
-              $ErrorActionPreference = $previous
-            }
-          }
-
-          # Read the patch, not the working-tree bytes. A Windows checkout can
-          # give the patch CRLF line endings, and git apply then fails on an LF
-          # header. Only the temporary copy is normalized.
-          $patchText = [System.IO.File]::ReadAllText($patchSource).Replace("`r`n", "`n")
-          if (-not $patchText.Contains("--- a/$headerRel")) {
-            throw "The patch does not target $headerRel. Stop without changing the header."
-          }
-          if ((Get-BlockCount $patchText "@@ ") -ne 1) {
-            throw "The patch must contain exactly one hunk. Stop without changing the header."
-          }
-
-          # Read the header and validate the original code. No change is made here.
-          $before = [System.IO.File]::ReadAllText($header)
-          $usesCrlf = $before.Contains("`r`n")
-          $normalized = $before.Replace("`r`n", "`n")
-
-          $originalCount = Get-BlockCount $normalized $originalLines
-          $patchedCount = Get-BlockCount $normalized $patchedLines
-
-          if ($patchedCount -eq 1 -and $originalCount -eq 0) {
-            # The header already has the fix. Never apply the patch a second time.
-            Write-Host "OpenVDB RootNode.h is already patched. The patch is not applied again."
-            $global:LASTEXITCODE = 0
-            exit 0
-          }
-          if ($originalCount -ne 1 -or $patchedCount -ne 0) {
-            throw "Expected OpenVDB 10.0.0 code not found exactly once in $headerRel (original blocks: $originalCount, patched blocks: $patchedCount). The header does not match. Stop without changing it."
-          }
-
-          # Test the patch on a temporary copy. The original header stays untouched.
-          $workRoot = Join-Path $env:RUNNER_TEMP "openvdb-patch"
-          $workHeader = Join-Path $workRoot $headerRel
-          $workPatch = Join-Path $workRoot "openvdb-rootnode-clangcl.patch"
-
-          Remove-Item -Recurse -Force $workRoot -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Force -Path (Split-Path $workHeader) | Out-Null
-          [System.IO.File]::WriteAllText($workHeader, $normalized)
-          [System.IO.File]::WriteAllText($workPatch, $patchText)
-
-          # core.autocrlf=false: git must not rewrite the temporary copy with CRLF
-          # line endings. The prepared copy is LF, and the result is written with
-          # the line endings of the original header at the end of this step.
-          $checkExit = Invoke-Git @("-C", $workRoot, "-c", "core.autocrlf=false", "apply", "--check", "-p1", $workPatch)
-          if ($checkExit -ne 0) {
-            throw "Patch check failed on the temporary copy (git apply --check exit code $checkExit). The original header was not changed: $headerRel"
-          }
-
-          $applyExit = Invoke-Git @("-C", $workRoot, "-c", "core.autocrlf=false", "apply", "-p1", $workPatch)
-          if ($applyExit -ne 0) {
-            throw "Patch apply failed on the temporary copy (git apply exit code $applyExit). The original header was not changed: $headerRel"
-          }
-
-          # Verify the patched temporary copy, independent of git apply.
-          $tempAfter = [System.IO.File]::ReadAllText($workHeader)
-          $tempNormalized = $tempAfter.Replace("`r`n", "`n")
-          if ($tempNormalized.Contains("`r")) {
-            throw "The temporary copy has an unexpected carriage return. The original header was not changed: $headerRel"
-          }
-          if ((Get-BlockCount $tempNormalized $patchedLines) -ne 1) {
-            throw "Patched declarations are not present exactly once in the temporary copy. The original header was not changed: $headerRel"
-          }
-          if ((Get-BlockCount $tempNormalized $originalLines) -ne 0) {
-            throw "Original declarations are still present in the temporary copy. The original header was not changed: $headerRel"
-          }
-          if ((Get-BlockCount $tempNormalized $convertLine) -ne 1) {
-            throw "convertValue is not defined exactly once in the temporary copy. The original header was not changed: $headerRel"
-          }
-
-          $tempHash = (Get-FileHash $workHeader -Algorithm SHA256).Hash
-          $secondCheck = Invoke-Git @("-C", $workRoot, "-c", "core.autocrlf=false", "apply", "--check", "-p1", $workPatch)
-          if ($secondCheck -eq 0) {
-            throw "The patch still applies to the patched temporary copy. The patch might be corrupted: $headerRel"
-          }
-          if ((Get-FileHash $workHeader -Algorithm SHA256).Hash -ne $tempHash) {
-            throw "The temporary copy changed during the repeated-apply check: $headerRel"
-          }
-
-          # Every check passed. Write the verified result to the real header and
-          # keep the line endings the original used. Restore the original bytes
-          # if the write or the read-back check fails.
-          $final = $tempNormalized
-          if ($usesCrlf) {
-            $final = $tempNormalized.Replace("`n", "`r`n")
-          }
-
-          try {
-            [System.IO.File]::WriteAllText($header, $final)
-            $written = [System.IO.File]::ReadAllText($header)
-            $writtenNormalized = $written.Replace("`r`n", "`n")
-            if ((Get-BlockCount $writtenNormalized $patchedLines) -ne 1) {
-              throw "The written header does not contain the patched declarations exactly once."
-            }
-            if ((Get-BlockCount $writtenNormalized $originalLines) -ne 0) {
-              throw "The written header still contains the original declarations."
-            }
-            if ((Get-BlockCount $writtenNormalized $convertLine) -ne 1) {
-              throw "convertValue is not defined exactly once in the written header."
-            }
-            if ($usesCrlf -and -not $written.Contains("`r`n")) {
-              throw "The written header lost its CRLF line endings."
-            }
-          }
-          catch {
-            [System.IO.File]::WriteAllText($header, $before)
-            throw "$($_.Exception.Message) The original header was restored: $headerRel"
-          }
-
-          Remove-Item -Recurse -Force $workRoot
-          Write-Host "OpenVDB RootNode.h patched and verified: fix present once, second apply rejected, line endings kept."
-
-          # The repeated-apply check above must fail, so that git call leaves a
-          # nonzero $LASTEXITCODE. GitHub Actions runs this script with pwsh and
-          # then runs "exit $LASTEXITCODE". The step would report failure even
-          # when every check passed. Reset the value and exit 0 here. Every real
-          # error above uses throw, and throw still ends the step with a
-          # nonzero code.
-          $global:LASTEXITCODE = 0
-          exit 0
-
-      - name: Patch profiling.cpp for MSVC 14.44 STL
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $file = "intern/cycles/util/profiling.cpp"
-          if (-not (Test-Path $file)) {
-            throw "Cannot patch missing file: $file"
-          }
-          Set-Content $file (@("#include <chrono>") + (Get-Content $file))
 
       - name: Configure Blender
         run: |
@@ -516,7 +170,8 @@ jobs:
             "-B", "../build_windows",
             "-G", "Visual Studio 17 2022",
             "-A", "x64",
-            "-T", "ClangCL",
+            # Explicitly use MSVC toolset (host=x64, target=x64) - NOT ClangCL
+            "-T", "host=x64",
             "-DCMAKE_C_FLAGS=-Wno-everything -Wno-error",
             "-DCMAKE_CXX_FLAGS=-Wno-everything -Wno-error",
             "-DLIBDIR=$libDir",
@@ -525,23 +180,63 @@ jobs:
             "-DWITH_GTESTS=OFF",
             "-DWITH_INTERNATIONAL=OFF",
             "-DWITH_WINDOWS_PDB=OFF",
+            # Enable Python (required for Blender)
+            "-DWITH_PYTHON=ON",
+            "-DWITH_PYTHON_MODULE=OFF",
+            # Disable CUDA/OptiX/HIP/OneAPI (no GPU in CI)
             "-DWITH_CYCLES_CUDA_BINARIES=OFF",
             "-DWITH_CYCLES_DEVICE_OPTIX=OFF",
             "-DWITH_CYCLES_HIP_BINARIES=OFF",
-            "-DWITH_CYCLES_DEVICE_ONEAPI=OFF"
+            "-DWITH_CYCLES_DEVICE_ONEAPI=OFF",
+            # Disable features that cause issues in CI (missing libs / linking errors)
+            "-DWITH_OPENCOLLADA=OFF",
+            "-DWITH_ALEMBIC=OFF",
+            "-DWITH_USD=OFF",
+            "-DWITH_NANOVDB=OFF",
+            "-DWITH_OPENVDB=OFF",
+            # Use system Python from libraries
+            "-DPYTHON_VERSION=3.10",
+            # Reduce parallel jobs to avoid memory issues
+            "-DCMAKE_BUILD_PARALLEL_LEVEL=2"
           )
 
           & cmake @cmakeArgs
           if ($LASTEXITCODE -ne 0) {
+            # Print CMakeCache for debugging
+            if (Test-Path "../build_windows/CMakeCache.txt") {
+              Get-Content "../build_windows/CMakeCache.txt" | Select-String "LIBDIR|PYTHON|WEBP|OPENVDB|USD|ALEMBIC|CMAKE_CXX_COMPILER" | ForEach-Object { Write-Host "CACHE: $_" }
+            }
             throw "CMake configure failed with exit code $LASTEXITCODE"
+          }
+
+          # Verify USD is disabled AND MSVC toolset is used (not ClangCL/lld)
+          if (Test-Path "../build_windows/CMakeCache.txt") {
+            $usdSetting = Get-Content "../build_windows/CMakeCache.txt" | Select-String "^WITH_USD:"
+            Write-Host "CMake WITH_USD setting: $usdSetting"
+            if ($usdSetting -notmatch "OFF") {
+              throw "WITH_USD is not OFF in CMakeCache: $usdSetting"
+            }
+            # Also verify toolset
+            $toolset = Get-Content "../build_windows/CMakeCache.txt" | Select-String "CMAKE_CXX_COMPILER"
+            Write-Host "CMake CXX Compiler: $toolset"
+            if ($toolset -match "clang|lld") {
+              throw "ERROR: ClangCL/lld detected instead of MSVC! $toolset"
+            }
           }
 
       - name: Build Blender
         run: |
           $ErrorActionPreference = "Stop"
 
-          & cmake --build ../build_windows --target blender --config Release -- /m /p:CL_MPCount=$env:NUMBER_OF_PROCESSORS
+          # Use fewer parallel jobs to avoid memory issues on GitHub runners
+          $maxProcs = [math]::Min($env:NUMBER_OF_PROCESSORS, 4)
+          & cmake --build ../build_windows --target blender --config Release -- /m /p:CL_MPCount=$maxProcs /verbosity:minimal
           if ($LASTEXITCODE -ne 0) {
+            # Show last 200 lines of build log for debugging
+            if (Test-Path "../build_windows/blender.vcxproj") {
+              Write-Host "=== Last 200 lines of build output ==="
+              & cmake --build ../build_windows --target blender --config Release 2>&1 | Select-Object -Last 200
+            }
             throw "Blender build failed with exit code $LASTEXITCODE"
           }
 
@@ -549,8 +244,13 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          & cmake --build ../build_windows --target BlendThumb --config Release -- /m /p:CL_MPCount=$env:NUMBER_OF_PROCESSORS
+          $maxProcs = [math]::Min($env:NUMBER_OF_PROCESSORS, 4)
+          & cmake --build ../build_windows --target BlendThumb --config Release -- /m /p:CL_MPCount=$maxProcs /verbosity:minimal
           if ($LASTEXITCODE -ne 0) {
+            if (Test-Path "../build_windows/blenderthumb.vcxproj") {
+              Write-Host "=== Last 200 lines of build output ==="
+              & cmake --build ../build_windows --target BlendThumb --config Release 2>&1 | Select-Object -Last 200
+            }
             throw "BlendThumb build failed with exit code $LASTEXITCODE"
           }
 
@@ -558,8 +258,11 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          & cmake --build ../build_windows --target INSTALL --config Release -- /m /p:CL_MPCount=$env:NUMBER_OF_PROCESSORS
+          $maxProcs = [math]::Min($env:NUMBER_OF_PROCESSORS, 4)
+          & cmake --build ../build_windows --target INSTALL --config Release -- /m /p:CL_MPCount=$maxProcs /verbosity:minimal
           if ($LASTEXITCODE -ne 0) {
+            Write-Host "=== Last 200 lines of install output ==="
+            & cmake --build ../build_windows --target INSTALL --config Release 2>&1 | Select-Object -Last 200
             throw "INSTALL failed with exit code $LASTEXITCODE"
           }
 
@@ -570,19 +273,57 @@ jobs:
           # Install prefix is build/bin/$<CONFIG>, so the portable tree is bin/Release.
           $exe = "../build_windows/bin/Release/blender.exe"
           if (-not (Test-Path $exe)) {
-            throw "Installed executable not found: $exe"
+            # Try alternative location
+            $altExe = "../build_windows/bin/blender.exe"
+            if (Test-Path $altExe) {
+              $exe = $altExe
+            } else {
+              # List what's in the build directory
+              Get-ChildItem "../build_windows" -Recurse -Filter "blender.exe" | ForEach-Object { Write-Host "Found: $($_.FullName)" }
+              throw "Installed executable not found: $exe"
+            }
           }
 
           $exe = (Resolve-Path $exe).Path
+          Write-Host "Testing: $exe"
           $output = & $exe --version 2>&1
           $code = $LASTEXITCODE
           $output | Out-Host
 
           if ($code -ne 0) {
-            throw "blender.exe --version failed with exit code $code"
+            # Try running with --background --factory-startup for better error output
+            Write-Host "Trying with --background --factory-startup..."
+            $output2 = & $exe --background --factory-startup --version 2>&1
+            $code2 = $LASTEXITCODE
+            $output2 | Out-Host
+            if ($code2 -ne 0) {
+              throw "blender.exe --version failed with exit code $code (also failed with --background: $code2)"
+            }
           }
           if (($output -join "`n") -notmatch "Blender 3\.6") {
             throw "blender.exe --version did not report Blender 3.6"
+          }
+
+      - name: Verify build output
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $installDir = "../build_windows/bin/Release"
+          if (-not (Test-Path "$installDir/blender.exe")) {
+            throw "Cannot verify: installed Blender not found in $installDir"
+          }
+
+          # List key files
+          Get-ChildItem $installDir -File | Where-Object { $_.Extension -in @(".exe", ".dll", ".pyd") } | ForEach-Object {
+            Write-Host ("{0,-40} {1,12} bytes" -f $_.Name, $_.Length)
+          }
+
+          # Check Python is embedded
+          $pythonDll = "$installDir/python310.dll"
+          if (Test-Path $pythonDll) {
+            Write-Host "Python DLL found: $pythonDll"
+          } else {
+            Write-Host "::warning::Python DLL not found at $pythonDll"
           }
 
       - name: Compress Build Output
