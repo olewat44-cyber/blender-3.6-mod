@@ -172,8 +172,9 @@ jobs:
             "-A", "x64",
             # Explicitly use MSVC toolset (host=x64, target=x64) - NOT ClangCL
             "-T", "host=x64",
-            "-DCMAKE_C_FLAGS=-Wno-everything -Wno-error",
-            "-DCMAKE_CXX_FLAGS=-Wno-everything -Wno-error",
+            # MSVC doesn't support -Wno-everything (Clang flag). Use /W0 /WX- instead
+            "-DCMAKE_C_FLAGS=/W0 /WX-",
+            "-DCMAKE_CXX_FLAGS=/W0 /WX-",
             "-DLIBDIR=$libDir",
             "-DWITH_UNITY_BUILD=OFF",
             "-DWITH_BUILDINFO=OFF",
